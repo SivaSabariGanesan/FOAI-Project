@@ -96,46 +96,54 @@ class RAGChat:
             results.append((float(score), self.texts[idx], self.metadata[idx]))
         return results
 
-    def generate_with_ollama(self, prompt: str, max_tokens: int = 512, timeout: int = 30) -> str:
+    def generate_with_ollama(self, prompt: str, max_tokens: int = 512, timeout: int = 60) -> str:
         """
-        Try several Ollama CLI command variants and decode output as UTF-8.
+        Generate response using Ollama CLI with proper command structure.
         Returns the model output as a string or a helpful error message.
         """
-        tried = []
-        cmds = [
-            [self.ollama_cli, "run", self.ollama_model, "--prompt", prompt],
-            [self.ollama_cli, "generate", self.ollama_model, "--prompt", prompt],
-            [self.ollama_cli, "run", self.ollama_model, prompt],
-        ]
-
-        last_err = "unknown"
-        for cmd in cmds:
-            tried.append(" ".join(cmd[:3]))
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=False, check=True, timeout=timeout)
-                stdout_bytes = proc.stdout or b""
-                stderr_bytes = proc.stderr or b""
-
-                stdout = stdout_bytes.decode("utf-8", errors="ignore").strip()
-                stderr = stderr_bytes.decode("utf-8", errors="ignore").strip()
-
-                out = stdout or stderr
-                if out:
-                    return out
-            except FileNotFoundError:
-                return (
-                    "ERROR: Ollama CLI not found. Install Ollama (https://ollama.com) and ensure 'ollama' is on PATH."
-                )
-            except subprocess.CalledProcessError as e:
-                last_err = (e.stderr.decode("utf-8", errors="ignore") if isinstance(e.stderr, (bytes, bytearray))
-                            else str(e))
-                # try next variant
-                continue
-            except subprocess.TimeoutExpired:
-                last_err = "timeout"
-                continue
-
-        return f"ERROR: Ollama generation failed. Tried variants: {tried}. Last error: {last_err}"
+        try:
+            # Use the correct Ollama CLI command structure
+            cmd = [self.ollama_cli, "run", self.ollama_model]
+            
+            # Run the command with the prompt as stdin
+            proc = subprocess.run(
+                cmd, 
+                input=prompt, 
+                capture_output=True, 
+                text=True, 
+                check=False,  # Don't raise on non-zero exit
+                timeout=timeout,
+                encoding='utf-8'
+            )
+            
+            # Get output from stdout
+            stdout = proc.stdout.strip() if proc.stdout else ""
+            stderr = proc.stderr.strip() if proc.stderr else ""
+            
+            # If we got output from stdout, return it
+            if stdout:
+                return stdout
+            
+            # If no stdout but stderr has content, it might be an error
+            if stderr:
+                print(f"Ollama stderr: {stderr}")
+                return f"ERROR: {stderr}"
+            
+            # If process failed with no output
+            if proc.returncode != 0:
+                return f"ERROR: Ollama process failed with exit code {proc.returncode}"
+            
+            # Empty response
+            return "ERROR: No response from model"
+            
+        except FileNotFoundError:
+            return (
+                "ERROR: Ollama CLI not found. Install Ollama (https://ollama.com) and ensure 'ollama' is on PATH."
+            )
+        except subprocess.TimeoutExpired:
+            return f"ERROR: Ollama request timed out after {timeout} seconds"
+        except Exception as e:
+            return f"ERROR: Unexpected error: {str(e)}"
 
     # Optional: small emoji post-processor if model doesn't include emoji
     @staticmethod
@@ -214,48 +222,62 @@ def home():
 
 @app.route("/chat", methods=["POST"])
 def chat():
-    data = request.get_json() or {}
-    message = data.get("message", "").strip()
-    top_k = int(data.get("top_k", 4))
-    if not message:
-        return jsonify({"error": "Missing 'message' in request"}), 400
+    try:
+        data = request.get_json() or {}
+        message = data.get("message", "").strip()
+        top_k = int(data.get("top_k", 4))
+        if not message:
+            return jsonify({"error": "Missing 'message' in request"}), 400
 
-    # Retrieval
-    retrieved = rag.retrieve(message, top_k=top_k) if rag and rag.index is not None else []
-    if retrieved:
-        contexts = "\n\n".join([f"Source ({r[2].get('path')}):\n{r[1]}" for r in retrieved])
-    else:
-        contexts = "No context available."
+        print(f"Received message: {message}")
 
-    # Build prompt (ask model to include emojis)
-    prompt = (
-        "You are an assistant that understands sign-language descriptions and maps them to clear, natural-language answers. "
-        "Use the provided CONTEXT to answer when relevant. If the CONTEXT does not contain relevant information, "
-        "you can answer based on general knowledge in a friendly and concise manner. "
-        "Add appropriate emojis in your short answers to make them lively.\n\n"
-        f"CONTEXT:\n{contexts}\n\nQUESTION:\n{message}\n\nANSWER:"
-    )
+        # Retrieval
+        retrieved = rag.retrieve(message, top_k=top_k) if rag and rag.index is not None else []
+        if retrieved:
+            contexts = "\n\n".join([f"Source ({r[2].get('path')}):\n{r[1]}" for r in retrieved])
+            print(f"Retrieved {len(retrieved)} documents")
+        else:
+            contexts = "No context available."
+            print("No documents retrieved")
 
-    # Generate answer via Ollama CLI
-    raw_answer = rag.generate_with_ollama(prompt)
-
-    # If Ollama failed or returned error string, fall back to a safe reply
-    if raw_answer.startswith("ERROR:") or raw_answer.strip() == "":
-        fallback = (
-            "Sorry — I couldn't generate a response using the local model. "
-            "Try again or check the server logs. 🤖"
+        # Build prompt (ask model to include emojis)
+        prompt = (
+            "You are an assistant that understands sign-language descriptions and maps them to clear, natural-language answers. "
+            "Use the provided CONTEXT to answer when relevant. If the CONTEXT does not contain relevant information, "
+            "you can answer based on general knowledge in a friendly and concise manner. "
+            "Add appropriate emojis in your short answers to make them lively.\n\n"
+            f"CONTEXT:\n{contexts}\n\nQUESTION:\n{message}\n\nANSWER:"
         )
-        # Allow adding some emoji flair
-        answer = RAGChat.add_emojis(fallback)
-    else:
-        # raw_answer may include multiple lines; strip safely
-        answer = raw_answer.strip()
-        # If the model didn't include emojis, add simple ones for common phrases
-        if not any(ord(ch) > 10000 for ch in answer):  # rough check for existing emoji chars
-            answer = RAGChat.add_emojis(answer)
 
-    sources = [r[2] for r in retrieved] if retrieved else []
-    return jsonify({"answer": answer, "sources": sources})
+        print("Generating response with Ollama...")
+        
+        # Generate answer via Ollama CLI
+        raw_answer = rag.generate_with_ollama(prompt)
+        
+        print(f"Raw answer: {raw_answer[:100]}...")
+
+        # If Ollama failed or returned error string, fall back to a safe reply
+        if raw_answer.startswith("ERROR:") or raw_answer.strip() == "":
+            print(f"Ollama error: {raw_answer}")
+            fallback = (
+                "Sorry — I couldn't generate a response using the local model. "
+                "Try again or check the server logs. 🤖"
+            )
+            # Allow adding some emoji flair
+            answer = RAGChat.add_emojis(fallback)
+        else:
+            # raw_answer may include multiple lines; strip safely
+            answer = raw_answer.strip()
+            # If the model didn't include emojis, add simple ones for common phrases
+            if not any(ord(ch) > 10000 for ch in answer):  # rough check for existing emoji chars
+                answer = RAGChat.add_emojis(answer)
+
+        sources = [r[2] for r in retrieved] if retrieved else []
+        return jsonify({"answer": answer, "sources": sources})
+        
+    except Exception as e:
+        print(f"Error in chat endpoint: {str(e)}")
+        return jsonify({"error": f"Server error: {str(e)}"}), 500
 
 
 @app.route("/reload", methods=["POST"])
